@@ -14,19 +14,51 @@
 # limitations under the License.
 """
 
-import pickle
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from typing import Dict, List, Tuple
 
+import msgpack
+import numpy as np
 import zmq
 
 from fastdeploy import envs
 from fastdeploy.engine.request import Request, RequestOutput
 from fastdeploy.metrics.metrics import main_process_metrics
 from fastdeploy.utils import get_logger
+
+_NDARRAY_TAG = "__fd_ndarray__"
+
+
+def _msgpack_default(obj):
+    """Safe msgpack serializer for types not natively handled by msgpack."""
+    if isinstance(obj, np.ndarray):
+        return {
+            _NDARRAY_TAG: True,
+            "dtype": obj.dtype.str,
+            "shape": list(obj.shape),
+            "data": np.ascontiguousarray(obj).tobytes(),
+        }
+    if hasattr(obj, "tolist"):
+        # paddle.Tensor and similar array-like objects
+        return obj.tolist()
+    if hasattr(obj, "_asdict"):
+        return list(obj)
+    if hasattr(obj, "__dataclass_fields__"):
+        return asdict(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not msgpack serializable")
+
+
+def _msgpack_object_hook(obj):
+    """Restore tagged numpy arrays without executing arbitrary code."""
+    if isinstance(obj, dict) and obj.get(_NDARRAY_TAG) is True:
+        dtype = np.dtype(obj["dtype"])
+        shape = tuple(obj["shape"])
+        return np.frombuffer(obj["data"], dtype=dtype).reshape(shape).copy()
+    return obj
 
 
 class SplitwiseConnector:
@@ -345,7 +377,7 @@ class SplitwiseConnector:
             for key, info in cache_info.items():
                 self._send_message(key, "cache_sync", info)
 
-    def _serialize_message(self, msg_type: str, payload) -> bytes:
+    def _serialize_message(self, msg_type: str, payload) -> List[bytes]:
         # TODO 压缩
         if msg_type == "decode" or msg_type == "prefill":
             payload = [output.to_dict() for output in payload]
@@ -353,26 +385,18 @@ class SplitwiseConnector:
         # Prepare data
         data = {"type": msg_type, "payload": payload}
 
-        # Pickle protocol 5 supports extracting large arrays (buffers)
-        buffers = []
-        # Serialize main data, strip large arrays as references into buffers
-        main_bytes = pickle.dumps(data, protocol=5, buffer_callback=buffers.append)
-        # Serialize using pickle protocol 5 which provides efficient handling
-        # of large numpy arrays through out-of-band buffers.
-        # Returns: [main_bytes, buffer1, buffer2, ...]
-        # where main_bytes contains the serialized structure and buffers contain
-        # the actual array data extracted for efficient transmission.
-        return [main_bytes] + buffers
+        # Use msgpack instead of pickle to avoid arbitrary code execution on deserialization.
+        main_bytes = msgpack.packb(data, default=_msgpack_default, use_bin_type=True)
+        return [main_bytes]
 
     def _deserialize_message(self, frames: List[bytes]):
         """
-        Deserialize message from ZMQ frames using pickle protocol 5.
+        Deserialize message from ZMQ frames using msgpack.
 
         Args:
             frames: List of byte frames where:
                 - frames[0]: Identity frame (sender address)
-                - frames[1]: Main pickled data structure
-                - frames[2:]: Out-of-band buffers (numpy arrays)
+                - frames[1]: Main msgpack-encoded data structure
 
         Returns:
             Tuple of (message_type: str, payload: Any)
@@ -383,10 +407,9 @@ class SplitwiseConnector:
             raise ValueError(f"Received frames too short: expected at least 2 frames but got {len(frames)}")
 
         main_bytes = frames[1]
-        buffers = frames[2:]
-
-        # Restore data, pickle will automatically fill buffers back into numpy arrays
-        message = pickle.loads(main_bytes, buffers=buffers)
+        message = msgpack.unpackb(main_bytes, object_hook=_msgpack_object_hook, raw=False)
+        if not isinstance(message, dict) or "type" not in message or "payload" not in message:
+            raise ValueError("Invalid splitwise message format: expected dict with 'type' and 'payload'")
         return message["type"], message["payload"]
 
     def _process_message(self, frames: List[bytes]):

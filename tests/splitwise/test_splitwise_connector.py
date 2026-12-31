@@ -582,3 +582,42 @@ def test_send_message_logs_error_when_serialize_fails():
     error_msg = connector.logger.error.call_args[0][0]
     assert "Message preparation failed" in error_msg
     assert "serialize error" in error_msg
+
+
+def test_deserialize_message_rejects_malicious_pickle_payload():
+    """Malicious pickle payloads must never execute code during deserialization."""
+    import pickle
+
+    executed = []
+
+    class _Exploit:
+        def __reduce__(self):
+            return (executed.append, ("pwned",))
+
+    connector = _build_connector()
+    malicious_bytes = pickle.dumps(_Exploit(), protocol=5)
+
+    with pytest.raises(Exception):
+        connector._deserialize_message([b"identity", malicious_bytes])
+    assert executed == []
+
+    connector.logger = Mock()
+    connector._process_message([b"identity", malicious_bytes])
+    assert executed == []
+    connector.logger.error.assert_called_once()
+
+
+def test_serialize_deserialize_ndarray_roundtrip():
+    """Numpy arrays in payloads should round-trip safely through msgpack."""
+    import numpy as np
+
+    connector = _build_connector()
+    arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+    frames = [b"identity"] + connector._serialize_message("cache_sync", [{"request_id": "req-arr", "data": arr}])
+    msg_type, payload = connector._deserialize_message(frames)
+
+    assert msg_type == "cache_sync"
+    assert payload[0]["request_id"] == "req-arr"
+    assert isinstance(payload[0]["data"], np.ndarray)
+    assert payload[0]["data"].dtype == np.float32
+    assert np.array_equal(payload[0]["data"], arr)
