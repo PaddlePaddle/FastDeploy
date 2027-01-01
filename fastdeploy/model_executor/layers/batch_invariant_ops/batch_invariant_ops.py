@@ -383,8 +383,9 @@ def mean_kernel(
         # Calculate input indices
         input_idx = m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
 
-        # Load and accumulate
-        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
+        # Load in FP32 before block reduction to prevent FP16 block-sum overflow
+        # (> 65504 -> +inf / NaN) and BF16 precision loss.
+        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0).to(tl.float32)
         acc += tl.sum(vals)
 
     # Compute mean and store
@@ -749,9 +750,9 @@ def mean_batch_invariant(
             n_elems *= s
         result = paddle.sum(x, keepdim=keepdim, dtype=paddle.float32) / n_elems
     elif type(axis) is int:
-        result = mean_dim(x, axis, keepdim=keepdim)
+        result = mean_dim(x, axis, keepdim=keepdim, dtype=dtype)
     elif len(axis) == 1:  # axis: int | Sequence[int]
-        result = mean_dim(x, axis[0], keepdim=keepdim)
+        result = mean_dim(x, axis[0], keepdim=keepdim, dtype=dtype)
     else:
         assert x.dtype in {paddle.float16, paddle.bfloat16, paddle.float32}, "only float types supported for now"
         n_elems = 1

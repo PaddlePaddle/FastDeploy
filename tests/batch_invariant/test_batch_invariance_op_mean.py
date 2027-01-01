@@ -54,6 +54,45 @@ class TestBatchInvariantForMean(unittest.TestCase):
         with set_batch_invariant_mode(True):
             self.run_iters(ass=True)
 
+    def test_fp16_no_block_overflow(self):
+        """FP16 inputs whose 1024-element block sum exceeds 65504 must not overflow."""
+        if not paddle.is_compiled_with_cuda():
+            self.skipTest("CUDA is required for Triton mean_dim kernel")
+        with set_batch_invariant_mode(True):
+            for n in (1023, 1024, 1025):
+                x = paddle.full([4, n], 100.0, dtype=paddle.float16)
+                out = paddle.mean(x, axis=-1)
+                self.assertEqual(out.dtype, paddle.float16)
+                self.assertTrue(bool(paddle.all(paddle.isfinite(out)).item()), f"Non-finite FP16 mean for N={n}")
+                diff = (out.astype("float32") - 100.0).abs().max().item()
+                self.assertEqual(diff, 0.0, f"Unexpected FP16 mean error for N={n}: diff={diff}")
+
+    def test_fp16_opposite_sign_blocks_no_nan(self):
+        """Opposite-sign FP16 blocks whose partial sums exceed 65504 must cancel to 0, not NaN."""
+        if not paddle.is_compiled_with_cuda():
+            self.skipTest("CUDA is required for Triton mean_dim kernel")
+        pos = paddle.full([2, 1024], 100.0, dtype=paddle.float16)
+        neg = paddle.full([2, 1024], -100.0, dtype=paddle.float16)
+        x = paddle.concat([pos, neg], axis=-1)
+        with set_batch_invariant_mode(True):
+            out = paddle.mean(x, axis=-1)
+        self.assertEqual(out.dtype, paddle.float16)
+        self.assertTrue(bool(paddle.all(paddle.isfinite(out)).item()), f"Expected finite mean, got {out}")
+        self.assertEqual(out.astype("float32").abs().max().item(), 0.0)
+
+    def test_fp16_dtype_override_forwarded(self):
+        """mean_batch_invariant must honor explicit dtype=paddle.float32 on single-axis calls."""
+        if not paddle.is_compiled_with_cuda():
+            self.skipTest("CUDA is required for Triton mean_dim kernel")
+        x = paddle.full([2, 1024], 100.0, dtype=paddle.float16)
+        with set_batch_invariant_mode(True):
+            out_int_axis = paddle.mean(x, axis=-1, dtype=paddle.float32)
+            out_list_axis = paddle.mean(x, axis=[-1], dtype=paddle.float32)
+        self.assertEqual(out_int_axis.dtype, paddle.float32)
+        self.assertEqual(out_list_axis.dtype, paddle.float32)
+        self.assertEqual((out_int_axis - 100.0).abs().max().item(), 0.0)
+        self.assertEqual((out_list_axis - 100.0).abs().max().item(), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
